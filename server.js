@@ -1,0 +1,32 @@
+require("dotenv").config();
+const express=require("express"), cors=require("cors"), helmet=require("helmet");
+const path=require("path"), fs=require("fs"), crypto=require("crypto");
+const bcrypt=require("bcryptjs"), jwt=require("jsonwebtoken"), multer=require("multer");
+const Database=require("better-sqlite3");
+const app=express(), PORT=process.env.PORT||3000;
+if(!process.env.JWT_SECRET) throw new Error("Set JWT_SECRET in .env");
+const dataDir=path.join(__dirname,"data"), uploadDir=path.join(__dirname,"uploads");
+fs.mkdirSync(dataDir,{recursive:true}); fs.mkdirSync(uploadDir,{recursive:true});
+app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"}}));
+app.use(cors()); app.use(express.json({limit:"1mb"}));
+app.use("/uploads",express.static(uploadDir,{maxAge:"7d"}));
+app.use(express.static(path.join(__dirname,"public")));
+const db=new Database(path.join(dataDir,"movie-star.db"));
+db.exec(`CREATE TABLE IF NOT EXISTS movies(id TEXT PRIMARY KEY,title TEXT NOT NULL,category TEXT NOT NULL,language TEXT,video_url TEXT NOT NULL,poster_path TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS admins(email TEXT PRIMARY KEY,password_hash TEXT NOT NULL);`);
+const email=(process.env.ADMIN_EMAIL||"admin@example.com").toLowerCase();
+if(!db.prepare("SELECT email FROM admins WHERE email=?").get(email)){
+ const pw=process.env.ADMIN_PASSWORD||"ChangeThisPassword123!";
+ db.prepare("INSERT INTO admins(email,password_hash) VALUES(?,?)").run(email,bcrypt.hashSync(pw,12));
+ console.log("Initial admin created. Change ADMIN_PASSWORD before production.");
+}
+const auth=(req,res,next)=>{try{const h=req.headers.authorization||"";req.admin=jwt.verify(h.replace(/^Bearer /i,""),process.env.JWT_SECRET);next()}catch{res.status(401).json({error:"Admin login required"})}};
+const storage=multer.diskStorage({destination:uploadDir,filename:(req,file,cb)=>cb(null,crypto.randomUUID()+path.extname(file.originalname).toLowerCase())});
+const upload=multer({storage,limits:{fileSize:5*1024*1024},fileFilter:(req,file,cb)=>cb(null,/^image\/(jpeg|png|webp)$/.test(file.mimetype))});
+const safeMovie=r=>({...r,poster_url:r.poster_path?`/uploads/${r.poster_path}`:null,video_url:undefined});
+app.get("/api/health",(req,res)=>res.json({ok:true,service:"Movie Star API"}));
+app.post("/api/admin/login",(req,res)=>{const {email,password}=req.body||{};const row=db.prepare("SELECT * FROM admins WHERE email=?").get(String(email||"").toLowerCase());if(!row||!bcrypt.compareSync(String(password||""),row.password_hash))return res.status(401).json({error:"Invalid login"});res.json({token:jwt.sign({email:row.email},process.env.JWT_SECRET,{expiresIn:"12h"})})});
+app.get("/api/movies",(req,res)=>{const {category}=req.query;const rows=category&&category!=="All"?db.prepare("SELECT * FROM movies WHERE category=? ORDER BY created_at DESC").all(category):db.prepare("SELECT * FROM movies ORDER BY created_at DESC").all();res.json(rows.map(safeMovie))});
+app.post("/api/admin/movies",auth,upload.single("poster"),(req,res)=>{const {title,category,language,video_url}=req.body;if(!title||!video_url||!/^https?:\/\//i.test(video_url))return res.status(400).json({error:"Title and valid http(s) video URL required"});if(!["Movie","Web Series","TV Show"].includes(category))return res.status(400).json({error:"Invalid category"});const id=crypto.randomUUID(),poster=req.file?.filename||null;db.prepare("INSERT INTO movies(id,title,category,language,video_url,poster_path) VALUES(?,?,?,?,?,?)").run(id,title,category,language||"",video_url,poster);res.status(201).json({id})});
+app.delete("/api/admin/movies/:id",auth,(req,res)=>{const row=db.prepare("SELECT poster_path FROM movies WHERE id=?").get(req.params.id);if(!row)return res.sendStatus(404);db.prepare("DELETE FROM movies WHERE id=?").run(req.params.id);if(row.poster_path)fs.rmSync(path.join(uploadDir,row.poster_path),{force:true});res.sendStatus(204)});
+app.get("/api/stream/:id",(req,res)=>{const row=db.prepare("SELECT video_url FROM movies WHERE id=?").get(req.params.id);if(!row)return res.sendStatus(404);res.redirect(302,row.video_url)});
+app.listen(PORT,()=>console.log(`Movie Star running on :${PORT}`));
